@@ -63,11 +63,12 @@ WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
 
 _GLUON_SUPPORTED_ARCHS = ("gfx1250", "gfx1250-strict", "gfx950")
 
-# gfx942 (8 XCDs): rotate the Triton 3D kernel's query blocks by the KV segment so
-# one sequence's segments are spread over every XCD instead of the XCD its query
-# block index selects (AITER_UA3D_XCD_ROTATE=0 turns it off).
-_XCD_ROTATE_3D = DEVICE_ARCH == "gfx942" and os.environ.get(
-    "AITER_UA3D_XCD_ROTATE", "1"
+# gfx942 (8 XCDs), head size >= 512: the Triton 3D kernel walks its programs
+# segment-fastest so one sequence's segments are spread over every XCD instead
+# of the XCD its query block index selects (AITER_UA3D_SEGM_FASTEST=0 turns it
+# off).
+_SEGM_FASTEST_3D = DEVICE_ARCH == "gfx942" and os.environ.get(
+    "AITER_UA3D_SEGM_FASTEST", "1"
 ) not in ("0", "false", "False")
 
 # LDS the gfx950 KV double buffer may occupy; a wider tile falls back to one buffer.
@@ -758,8 +759,8 @@ def _unified_attention_3d_triton(
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         TILE_SIZE=TILE_SIZE,
-        XCD_ROTATE=(
-            _XCD_ROTATE_3D and NUM_SEGMENTS > 1 and total_num_q_blocks > 1
+        SEGM_FASTEST=(
+            _SEGM_FASTEST_3D and NUM_SEGMENTS > 1 and params.head_size >= 512
         ),
         **config,
         enable_fp_fusion=True,
