@@ -382,6 +382,12 @@ def get_kernel_config_gluon_gfx942(m, n, k, routing_data):
         grid_m = routing_data.n_blocks(m, block_m)
         grid_n = triton.cdiv(n, block_n)
         grid = grid_m * grid_n * split_k
+        # a grid this small (one token: 4 rows) fills under a CTA per CU even before shrinking;
+        # 4 warps let BLOCK_N halve to 64 (block_n >= 16 * num_warps). gpt-oss-120b on MI300X
+        # (K 3072, N 6144/3072, 4 rows): 23.3/16.2 us vs 26.3/23.7 us with 8 warps; from 8 rows
+        # on (grid >= 256) BLOCK_N 128 x 8 warps stays faster
+        if tuned is None and num_warps == 8 and grid < 256:
+            num_warps = 4
         while block_n > 16 * num_warps and grid < 256:
             block_n = block_n // 2
             grid_m = routing_data.n_blocks(m, block_m)

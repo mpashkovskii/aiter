@@ -50,5 +50,15 @@
         "block_k": 128,
         "num_warps": 8,
         "waves_per_eu": 4
+    },
+    "bm32_n6144_k3072": {
+        "block_n": 256,
+        "block_k": 512,
+        "num_warps": 8
+    },
+    "bm32_n3072_k3072": {
+        "block_n": 256,
+        "block_k": 512,
+        "num_warps": 8
     }
 }
