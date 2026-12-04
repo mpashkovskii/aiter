@@ -6,7 +6,8 @@
       "DT"
     ],
     "attn_3d": [
-      "D"
+      "D",
+      "DT"
     ],
     "reduce": [
       "D"
@@ -17,6 +18,14 @@
     ]
   },
   "attn_2d": {
+    "D_LEQ_128.Q_GEQ_256.DT_any_fp8": {
+      "BLOCK_M": 256,
+      "num_warps": 4,
+      "num_stages": 1,
+      "waves_per_eu": 2,
+      "TILE_SIZE_MIN": 64,
+      "TILE_SIZE_MAX": 64
+    },
     "D_GEQ_256.Q_LEQ_1.DT_fp8_fp8": {
       "BLOCK_M": 16,
       "num_warps": 2,
@@ -123,6 +132,12 @@
     }
   },
   "attn_3d": {
+    "D_LEQ_128.DT_any_fp8": {
+      "BLOCK_M": 16,
+      "num_warps": 1,
+      "num_stages": 2,
+      "waves_per_eu": 2
+    },
     "D_GEQ_512": {
       "BLOCK_M": 16,
       "num_warps": 4,
