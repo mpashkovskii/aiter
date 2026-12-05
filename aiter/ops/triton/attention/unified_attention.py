@@ -10,6 +10,9 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     kernel_unified_attention_3d,
     reduce_segments,
 )
+from aiter.ops.triton._triton_kernels.attention.unified_attention_short_q import (
+    kernel_unified_attention_short_q,
+)
 from aiter.ops.triton._triton_kernels.flash_attn_triton_amd.utils import get_arch
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
@@ -55,6 +58,14 @@ _GLUON_REDUCE_MAX_SEGMENTS = 8
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
 _GFX12_3D_MAX_SEQLEN_Q = 16
 _GFX12_3D_MAX_QUERY_ROWS_PER_CU = 8
+
+# gfx942, short queries (speculative-decode verify, q_len = 1 + num_spec): the split-KV
+# kernel with one wave per program (kernel_unified_attention_short_q) reads the KV
+# cache at the decode launch's bandwidth, where the 3D kernel's multi-wave query tile
+# reaches about two thirds of it. It takes queries of 2 to 4 tokens with at most 32
+# query rows per KV head, the shapes it was tuned and tested on.
+_GFX942_SHORT_Q_MAX_SEQLEN_Q = 4
+_GFX942_SHORT_Q_MAX_ROWS = 32
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
@@ -235,6 +246,108 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     )
 
 
+def use_short_q_kernel(params: _UAParams, backend: str = "triton"):
+    # gfx942 Triton only; BF16/FP16 query and KV in the plain layout, no window,
+    # ALiBi, QQ bias, softcap or output quantization, head size 64, page 64.
+    return (
+        DEVICE_ARCH == "gfx942"
+        and backend == "triton"
+        and not params.all_decode
+        and not params.skip_reduce
+        and 2 <= int(params.max_seqlen_q) <= _GFX942_SHORT_Q_MAX_SEQLEN_Q
+        and int(params.max_seqlen_q) * params.num_queries_per_kv
+        <= _GFX942_SHORT_Q_MAX_ROWS
+        and params.q_dtype in (torch.bfloat16, torch.float16)
+        and params.kv_cache_dtype == params.q_dtype
+        and params.sliding_window <= 0
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and not params.softcap
+        and params.output_scale is None
+        and params.q_descale is None
+        and not params.shuffled_kv_cache
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == 64
+    )
+
+
+def _short_q_num_segments(num_seqs: int) -> int:
+    # enough programs for small batches, fewer partial results for large ones
+    # (swept at q_len 3 on a 1.6M-token context mix, MI300X)
+    if num_seqs <= 4:
+        return 64
+    if num_seqs <= 48:
+        return 32
+    return 16
+
+
+def _unified_attention_short_q_triton(params: _UAParams):
+    NUM_SEGMENTS = _short_q_num_segments(params.num_seqs)
+    segm_output = torch.empty(
+        params.num_tokens,
+        params.num_query_heads,
+        NUM_SEGMENTS,
+        params.head_size_v,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    segm_max = torch.empty(
+        params.num_tokens,
+        params.num_query_heads,
+        NUM_SEGMENTS,
+        dtype=torch.float32,
+        device=params.q.device,
+    )
+    segm_expsum = torch.empty_like(segm_max)
+    kernel_unified_attention_short_q[
+        (params.num_seqs, params.num_kv_heads, NUM_SEGMENTS)
+    ](
+        segm_output_ptr=segm_output,
+        segm_max_ptr=segm_max,
+        segm_expsum_ptr=segm_expsum,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        query_start_len_ptr=params.cu_seqlens_q,
+        qk_scale=params.softmax_scale * 1.4426950408889634,
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        block_table_stride=params.block_table.stride(0),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_k_cache_2=params.k.stride(2),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        stride_v_cache_2=params.v.stride(2),
+        num_query_heads=params.num_query_heads,
+        num_queries_per_kv=params.num_queries_per_kv,
+        BLOCK_M=max(
+            16,
+            triton.next_power_of_2(
+                int(params.max_seqlen_q) * params.num_queries_per_kv
+            ),
+        ),
+        HEAD_SIZE=params.head_size,
+        BLOCK_SIZE=params.block_size,
+        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
+        USE_SINKS=(params.sinks is not None),
+        num_warps=1,
+        num_stages=1,
+        waves_per_eu=2,
+    )
+    _reduce_segments_triton(
+        params,
+        segm_output,
+        segm_max,
+        segm_expsum,
+        NUM_SEGMENTS,
+        params.block_size,
+    )
+
+
 def unified_attention(
     q,
     k,
@@ -409,6 +522,10 @@ def unified_attention(
         output_scale=output_scale,
         skip_reduce=skip_reduce,
     )
+
+    if use_short_q_kernel(params, backend):
+        _unified_attention_short_q_triton(params)
+        return out
 
     # if batch contains a prefill
     if use_2d_kernel(params, backend):
