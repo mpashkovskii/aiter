@@ -824,6 +824,80 @@ def test_triton_unified_attn_sw_verify_split(
 
 
 @pytest.mark.parametrize(
+    "seq_lens, chunk_route",
+    [
+        # head-512 global layers (Gemma 4 31B, GQA 8): a short chunk on a long context
+        ([(160, 8192)], True),
+        # several prefill rows and a decode row
+        ([(200, 9000), (120, 30000), (1, 5000)], True),
+        # over 1024 query tokens, its 2d grid (82 query blocks x 4 KV heads)
+        # leaves the last wave mostly idle
+        ([(1300, 8192)], True),
+        # context under 4x the chunk: the 2d kernel
+        ([(512, 1500)], False),
+        # a verify batch (48 query rows per KV head): not a chunk
+        ([(6, 9000), (6, 700)], False),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_gfx942_short_chunk(seq_lens, chunk_route, monkeypatch):
+    if DEVICE_ARCH != "gfx942":
+        pytest.skip("gfx942 short-chunk dispatch")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    num_heads, head_size, block_size = (32, 4), 512, 16
+    query_lens = [q for q, _ in seq_lens]
+    kv_lens = [kv for _, kv in seq_lens]
+    q, k, v, _, _, _, out, cu_q, kv_lens_t, _, max_k, scale, window, table = (
+        generate_data(
+            seq_lens,
+            num_blocks=len(seq_lens) * -(-max(kv_lens) // block_size),
+            block_size=block_size,
+            head_size=head_size,
+            num_heads=num_heads,
+        )[:14]
+    )
+    ref = ref_paged_attn(
+        q, k, v, query_lens, kv_lens, table, scale, torch.bfloat16, None
+    ).float()
+
+    launched = []
+    launch_3d = ua._unified_attention_3d_triton
+
+    def spy_3d(params, *args, **kwargs):
+        launched.append((params, args[3]))
+        return launch_3d(params, *args, **kwargs)
+
+    monkeypatch.setattr(ua, "_unified_attention_3d_triton", spy_3d)
+    unified_attention(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max(query_lens),
+        seqused_k=kv_lens_t,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    if chunk_route:
+        assert len(launched) == 1
+        params, num_segments = launched[0]
+        assert num_segments == ua._gfx942_chunk_segments(params) > 1
+    else:
+        assert all(ua._gfx942_chunk_segments(p) == 0 for p, _ in launched)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
     "seq_lens, num_heads, block_size",
     [
         ([(8, 10246)], (16, 2), 8192),
