@@ -208,6 +208,8 @@ def _gfx950_split_grid(params: _UAParams):
 # the cheapest split; a longer chunk only when its 2d grid leaves over a quarter
 # of the CUs idle in its last wave and a split is cheaper than the 2d grid. The
 # fp32 partials stay within _GFX942_CHUNK_MAX_PARTIAL_ROWS tokens x segments.
+# The tile fits the 64 KB of LDS with FP8 q and KV only: a BF16 query block of
+# 128 x 512 alone needs 128 KB, so a BF16 call keeps the 2d kernel.
 # Short (speculative-decode verify) queries, up to _GFX942_CHUNK_MIN_ROWS query
 # rows per KV head, are not chunks and keep their route.
 _GFX942_CHUNK_CONFIG = dict(BLOCK_M=128, num_warps=4, num_stages=1, waves_per_eu=1)
@@ -228,6 +230,8 @@ def _gfx942_chunk_segments(params: _UAParams) -> int:
     if (
         DEVICE_ARCH != "gfx942"
         or params.head_size < 512
+        or params.q_dtype != e4m3_dtype
+        or params.kv_cache_dtype != e4m3_dtype
         or params.all_decode
         or params.shuffled_kv_cache
         or params.sliding_window > 0
