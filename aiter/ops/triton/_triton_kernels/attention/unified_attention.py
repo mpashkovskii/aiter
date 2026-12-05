@@ -30,6 +30,21 @@ def apply_softcap(S, x):
 
 
 @triton.jit
+def _fp8_p_shift(m, FP8_P_LOG2: tl.constexpr):
+    # The row max P is taken against. With an FP8 query, P is cast to the FP8
+    # dtype for the P.V dot, where e4m3 (e4m3fnuz: normals from 2^-7) flushes
+    # probabilities under about 2^-10 of the row max to zero while L still
+    # counts them, which biases long, diffuse rows toward zero. Against
+    # m - FP8_P_LOG2, P lies in [0, 2^FP8_P_LOG2] and keeps 2^-FP8_P_LOG2 more
+    # range; L carries the same factor (its sink seed too), so acc / L cancels
+    # it, and the 3D partials store M - FP8_P_LOG2 with L. No instruction per
+    # score: the shift is one subtraction per row.
+    if FP8_P_LOG2 > 0:
+        m = m - FP8_P_LOG2
+    return m
+
+
+@triton.jit
 def find_seq_idx(
     query_start_len_ptr,
     target_idx,
@@ -86,6 +101,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
+        "FP8_P_LOG2",
     ],
 )
 
@@ -144,6 +160,7 @@ def kernel_unified_attention_2d(
     SHUFFLED_KV_CACHE: tl.constexpr = False,  # bool
     SPLIT_UNMASKED_LOOP: tl.constexpr = False,  # bool
     K_WIDTH: tl.constexpr = 0,  # int
+    FP8_P_LOG2: tl.constexpr = 0,  # int, see _fp8_p_shift
 ):
     # SPLIT_UNMASKED_LOOP does not support SHUFFLED_KV_CACHE or SLIDING_WINDOW.
     tl.static_assert(
@@ -240,7 +257,8 @@ def kernel_unified_attention_2d(
             * RCP_LN2
         )
 
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    # P (and so L) carry the factor 2^FP8_P_LOG2, the sink's term included
+    L = tl.full([BLOCK_M], 1.0 * (2**FP8_P_LOG2), dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
 
     # sequence len for this particular sequence
@@ -375,7 +393,7 @@ def kernel_unified_attention_2d(
 
             m_j = tl.maximum(M, tl.max(S, axis=1))
             m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-            P = tl.math.exp2(S - m_j[:, None])
+            P = tl.math.exp2(S - _fp8_p_shift(m_j, FP8_P_LOG2)[:, None])
             l_j = tl.sum(P, axis=1)
             alpha = tl.math.exp2(M - m_j)
             acc = acc * alpha[:, None]
@@ -522,7 +540,7 @@ def kernel_unified_attention_2d(
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_j[:, None])
+        P = tl.math.exp2(S - _fp8_p_shift(m_j, FP8_P_LOG2)[:, None])
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
@@ -583,6 +601,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "SHUFFLED_KV_CACHE",
         "IS_Q_FP8",
         "IS_KV_FP8",
+        "FP8_P_LOG2",
     ],
 )
 
@@ -645,6 +664,7 @@ def kernel_unified_attention_3d(
     K_WIDTH: tl.constexpr = 0,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    FP8_P_LOG2: tl.constexpr = 0,  # int, see _fp8_p_shift
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -749,7 +769,8 @@ def kernel_unified_attention_3d(
     else:
         M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
 
-    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    # P (and so L) carry the factor 2^FP8_P_LOG2, the sink's term included
+    L = tl.full([BLOCK_M], 1.0 * (2**FP8_P_LOG2), dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_SIZE_PADDED], dtype=tl.float32)
 
     # context length for this particular sequences
@@ -946,7 +967,7 @@ def kernel_unified_attention_3d(
         m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
 
         # P : (BLOCK_M, TILE_SIZE,)
-        P = tl.math.exp2(S - m_j[:, None])
+        P = tl.math.exp2(S - _fp8_p_shift(m_j, FP8_P_LOG2)[:, None])
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
@@ -987,7 +1008,11 @@ def kernel_unified_attention_3d(
             + query_offset_1 * NUM_SEGMENTS_PER_SEQ
             + segm_idx
         )
-        tl.store(segm_max_ptr + segm_offset, M, mask=query_mask_0 & query_mask_1)
+        tl.store(
+            segm_max_ptr + segm_offset,
+            M - FP8_P_LOG2,
+            mask=query_mask_0 & query_mask_1,
+        )
         tl.store(segm_expsum_ptr + segm_offset, L, mask=query_mask_0 & query_mask_1)
 
 
