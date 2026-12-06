@@ -29,9 +29,12 @@ kernel, so outputs match it to FP8 rounding and their error against fp32 is the
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-# a Triton without Gluon's CDNA3 ops fails this import: the dispatcher then keeps
-# the 2d kernel
+# a Triton without Gluon's CDNA3 ops or gl.barrier (Triton < 3.7) fails this
+# import: the dispatcher then keeps the 2d kernel
 from triton.experimental.gluon.language.amd import cdna3  # noqa: F401
+
+if not hasattr(gl, "barrier"):
+    raise ImportError("the gfx942 long-prefill kernel needs gl.barrier (Triton 3.7)")
 
 
 @gluon.jit
