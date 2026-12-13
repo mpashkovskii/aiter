@@ -872,7 +872,8 @@ def test_fused_rms_add_rms_fp8_group_quant(M: int, N: int, with_scale: bool, dty
     up_torch = upcast(q_torch, s_torch, dtype=torch.float32, group_size=group_size)
     up_triton = upcast(q_triton, s_triton, dtype=torch.float32, group_size=group_size)
     torch.testing.assert_close(up_torch, up_triton, atol=0.1, rtol=0.13)
-    assert (up_torch != up_triton).float().mean().item() < 1e-3
+    flips = (q_torch.view(torch.uint8) != q_triton.view(torch.uint8)).float().mean()
+    assert flips.item() < 1e-3
 
     # the second half is fused_rms_fp8_group_quant on the new residual, bit for bit
     (q_ref, s_ref), _, _, _ = fused_rms_fp8_group_quant(
