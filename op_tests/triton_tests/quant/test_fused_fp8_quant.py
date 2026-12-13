@@ -867,12 +867,12 @@ def test_fused_rms_add_rms_fp8_group_quant(M: int, N: int, with_scale: bool, dty
     assert res_triton.dtype == dtype and q_triton.dtype == dtype_quant
     assert s_triton.shape == (M, (N + group_size - 1) // group_size)
     torch.testing.assert_close(res_torch, res_triton, atol=0.1, rtol=0.02)
-    torch.testing.assert_close(
-        upcast(q_torch, s_torch, dtype=torch.float32, group_size=group_size),
-        upcast(q_triton, s_triton, dtype=torch.float32, group_size=group_size),
-        atol=0.1,
-        rtol=0.1,
-    )
+    # the reference's reductions run in another order: a residual 1 ulp apart
+    # can move an FP8 value by one e4m3 step (at most 1/8 relative), rarely
+    up_torch = upcast(q_torch, s_torch, dtype=torch.float32, group_size=group_size)
+    up_triton = upcast(q_triton, s_triton, dtype=torch.float32, group_size=group_size)
+    torch.testing.assert_close(up_torch, up_triton, atol=0.1, rtol=0.13)
+    assert (up_torch != up_triton).float().mean().item() < 1e-3
 
     # the second half is fused_rms_fp8_group_quant on the new residual, bit for bit
     (q_ref, s_ref), _, _, _ = fused_rms_fp8_group_quant(
