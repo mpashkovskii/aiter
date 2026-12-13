@@ -1035,10 +1035,16 @@ def _fused_rms_add_rms_fp8_group_quant_kernel(
     mask = offs < n_cols
 
     x = tl.load(
-        inp_ptr + row * inp_row_stride + offs, mask=mask, other=0.0, cache_modifier=".cg"
+        inp_ptr + row * inp_row_stride + offs,
+        mask=mask,
+        other=0.0,
+        cache_modifier=".cg",
     ).to(tl.float32)
     res = tl.load(
-        res_ptr + row * res_row_stride + offs, mask=mask, other=0.0, cache_modifier=".cg"
+        res_ptr + row * res_row_stride + offs,
+        mask=mask,
+        other=0.0,
+        cache_modifier=".cg",
     ).to(tl.float32)
     w1 = tl.load(weight1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     y = _rmsmorm_op(x, w1, n_cols, eps1)

@@ -860,7 +860,14 @@ def test_fused_rms_add_rms_fp8_group_quant(M: int, N: int, with_scale: bool, dty
         x, res, w1, 1e-6, w2, 1e-6, scale, dtype_quant, group_size
     )
     (q_triton, s_triton), res_triton = fused_rms_add_rms_fp8_group_quant(
-        x, res, w1, 1e-6, w2, 1e-6, scale=scale, group_size=group_size,
+        x,
+        res,
+        w1,
+        1e-6,
+        w2,
+        1e-6,
+        scale=scale,
+        group_size=group_size,
         dtype_quant=dtype_quant,
     )
 
@@ -900,7 +907,13 @@ def test_fused_rms_add_rms_fp8_group_quant_strided_and_empty():
     assert torch.equal(q.view(torch.uint8), q_c.view(torch.uint8))
 
     (q, s), r = fused_rms_add_rms_fp8_group_quant(
-        x[:0], res[:0], w1, 1e-6, w2, 1e-6, group_size=group_size, dtype_quant=dtype_quant
+        x[:0],
+        res[:0],
+        w1,
+        1e-6,
+        w2,
+        1e-6,
+        group_size=group_size,
+        dtype_quant=dtype_quant,
     )
     assert q.shape == (0, N) and s.shape == (0, N // group_size) and r.shape == (0, N)
-
