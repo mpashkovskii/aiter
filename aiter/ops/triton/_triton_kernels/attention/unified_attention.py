@@ -645,6 +645,7 @@ def kernel_unified_attention_3d(
     K_WIDTH: tl.constexpr = 0,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    CG_KV_LOADS: tl.constexpr = False,  # bool: decode's .cg KV loads for q > 1
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -785,7 +786,7 @@ def kernel_unified_attention_3d(
     # this prefix can be skipped)
     num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
 
-    KV_cache_modifier: tl.constexpr = ".cg" if ALL_DECODE else ""
+    KV_cache_modifier: tl.constexpr = ".cg" if ALL_DECODE or CG_KV_LOADS else ""
     if q_descale_ptr is not None:
         q_descale = tl.load(q_descale_ptr)
         qk_scale = qk_scale * q_descale
