@@ -1436,3 +1436,151 @@ def test_triton_unified_attn_hd512_short_query(
     if DEVICE_ARCH == "gfx942" and long_ctx:
         # few long requests: 3D split-KV up to 8 query rows, 2D beyond
         assert chosen == [max_query_len > 8]
+
+
+def _hd512_verify(seq_lens, block_size, monkeypatch, max_seqlen_k=None, setup=None):
+    """hd512 GQA 8 call against the paged reference; returns the output, the
+    reference and the 3D kernel's launches (constexpr configuration)."""
+    module = sys.modules[unified_attention.__module__]
+    kernel = module.kernel_unified_attention_3d
+    launches = []
+
+    class Spy:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(
+                    {k: v for k, v in kwargs.items() if k.isupper()} | {"grid": grid}
+                )
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(module, "kernel_unified_attention_3d", Spy())
+    max_ctx = max(k for _, k in seq_lens)
+    (
+        query,
+        key_cache,
+        value_cache,
+        _shuffled_key_cache,
+        _shuffled_value_cache,
+        _sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_seqlen_q,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * (max_ctx // block_size + 1) + 64,
+        block_size=block_size,
+        head_size=512,
+        num_heads=(16, 2),
+        sliding_window=None,
+        shuffled_kv_cache=False,
+        device="cuda",
+    )
+    if setup is not None:
+        query, scale = setup(query, key_cache, value_cache, block_tables)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k or max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=None,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=None,
+        soft_cap=None,
+        sinks=None,
+    )
+    assert not output.isnan().any()
+    return output, ref_output, launches
+
+
+@pytest.mark.parametrize(
+    "max_query_len, block_m", [(2, 16), (3, 32), (4, 32), (5, 64), (8, 64)]
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_packing(
+    max_query_len: int, block_m: int, monkeypatch
+) -> None:
+    """A short hd512 query's 3D program holds all its rows of a KV head
+    (BLOCK_M = next_pow2(q x 8)), the KV split counts the programs that hold
+    rows, and the KV is read in 16-key page tiles with the next tile
+    prefetched."""
+    seq_lens = [(max_query_len, 40000 + 101 * i) for i in range(35)]
+    output, ref_output, launches = _hd512_verify(seq_lens, 64, monkeypatch)
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+    if DEVICE_ARCH != "gfx942":
+        return
+    (launch,) = launches
+    assert launch["BLOCK_M"] == block_m
+    assert launch["BLOCK_Q"] == block_m // 8
+    assert launch["TILE_SIZE"] == 16
+    assert launch["PAGE_TILE_LOADS"] and launch["PREFETCH_KV"]
+    # one program per (request, KV head): the split of q=1 decode
+    rows = launch["BLOCK_Q"]
+    decode = _hd512_verify([(1, k) for _, k in seq_lens], 64, monkeypatch)[2][-1]
+    if max_query_len <= rows:
+        assert launch["NUM_SEGMENTS_PER_SEQ"] == decode["NUM_SEGMENTS_PER_SEQ"]
+
+
+@pytest.mark.parametrize("max_query_len", [1, 2, 4, 8])
+@pytest.mark.parametrize("block_size", [16, 64])
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_tiny_contexts(
+    max_query_len: int, block_size: int, monkeypatch
+) -> None:
+    """Contexts of max_query_len to 40 keys: the last 16-key tile, the
+    prefetch past the last tile and segments cut at every tile offset."""
+    seq_lens = [(max_query_len, k) for k in range(max_query_len, 41)]
+    output, ref_output, _ = _hd512_verify(seq_lens, block_size, monkeypatch)
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("seq_len", [1602, 1603, 4097])
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_masked_row_negative_logits(
+    seq_len: int, monkeypatch
+) -> None:
+    """A q=4 verify split for a long max_seqlen_k (a CUDA-graph capture's),
+    every logit about -200: a row whose causal horizon ends before the last
+    segment must not come out zero (its empty segment's maximum is -inf)."""
+    q_len, block_size = 4, 64
+
+    def setup(query, key_cache, value_cache, block_tables):
+        u = torch.zeros(512, device="cuda")
+        u[0] = 1.0
+        blocks = block_tables[0, : -(-seq_len // block_size)].long()
+        key_cache[blocks] = (-10.0 * u).to(key_cache.dtype)
+        query = (20.0 * u).to(query.dtype).expand_as(query).contiguous()
+        return query, 1.0
+
+    output, ref_output, _ = _hd512_verify(
+        [(q_len, seq_len)], block_size, monkeypatch, max_seqlen_k=262144, setup=setup
+    )
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
