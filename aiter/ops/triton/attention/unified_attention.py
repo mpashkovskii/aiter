@@ -219,8 +219,23 @@ def _hd512_short_query(params: _UAParams) -> bool:
 _HD512_SHORT_QUERY_MAX_BLOCK_M = 64
 # Launch overrides of the packed 3D program (attn_3d keys), {} for the table's.
 _HD512_SHORT_QUERY_3D_CONFIG: dict = {}
-# The 3D kernel reads a tile inside one KV page from one block-table entry.
-_PAGE_TILE_LOADS = False
+# hd512 on the Triton 3D kernel takes 16-key tiles, each read from one KV page
+# (one block-table entry, a scalar base) and loaded one tile ahead of its dots.
+# At the table's 64-key tile a program holds 64 KB of K and V in VGPRs and
+# spills (71 VGPRs at BLOCK_M 16 and 4 warps): decode of 35 requests over 1.8M
+# tokens took 3.12 ms on MI300X, 2.02 ms with these tiles.
+_HD512_3D_TILE_SIZE = 16
+_PAGE_TILE_LOADS = True
+_PREFETCH_KV = True
+
+
+def _hd512_3d_tiles(params: _UAParams) -> bool:
+    return (
+        _HD512_3D_TILE_SIZE is not None
+        and params.head_size >= 512
+        and not params.shuffled_kv_cache
+        and params.block_size % _HD512_3D_TILE_SIZE == 0
+    )
 
 
 def _attn_3d_triton_config(params: _UAParams) -> dict:
@@ -503,6 +518,8 @@ def unified_attention(
             TILE_SIZE = block_size
         else:
             TILE_SIZE = CONFIG_TILE_SIZE
+        if not use_gluon_3d and _hd512_3d_tiles(params):
+            TILE_SIZE = _HD512_3D_TILE_SIZE
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -809,7 +826,8 @@ def _unified_attention_3d_triton(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         TILE_SIZE=TILE_SIZE,
         CG_KV_LOADS=_hd512_short_query(params),
-        PAGE_TILE_LOADS=_PAGE_TILE_LOADS,
+        PAGE_TILE_LOADS=_PAGE_TILE_LOADS and _hd512_3d_tiles(params),
+        PREFETCH_KV=_PREFETCH_KV and _hd512_3d_tiles(params),
         **config,
         enable_fp_fusion=True,
     )

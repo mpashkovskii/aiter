@@ -566,6 +566,65 @@ def kernel_unified_attention_2d(
     )
 
 
+@triton.jit
+def _page_tile_kv(
+    j,
+    valid,
+    block_tables_ptr,
+    block_table_offset,
+    key_cache_ptr,
+    value_cache_ptr,
+    kv_head_idx,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_k_cache_2,
+    stride_v_cache_0,
+    stride_v_cache_1,
+    stride_v_cache_2,
+    k_tile_offset,
+    v_tile_offset,
+    offs_t,
+    max_seq_prefix_len,
+    dim_mask,
+    v_dim_mask,
+    TILE_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    KV_cache_modifier: tl.constexpr,
+):
+    """K (HEAD_SIZE, TILE_SIZE) and V (TILE_SIZE, HEAD_SIZE) of tile j, which
+    lies in one page; nothing is read when valid is false."""
+    physical_block_idx = tl.load(
+        block_tables_ptr + block_table_offset + (j * TILE_SIZE) // BLOCK_SIZE
+    ).to(tl.int64)
+    page_row = (j * TILE_SIZE) % BLOCK_SIZE
+    k_base = (
+        key_cache_ptr
+        + physical_block_idx * stride_k_cache_0
+        + kv_head_idx * stride_k_cache_2
+        + page_row * stride_k_cache_1
+    )
+    v_base = (
+        value_cache_ptr
+        + physical_block_idx * stride_v_cache_0
+        + kv_head_idx * stride_v_cache_2
+        + page_row * stride_v_cache_1
+    )
+    tile_mask = ((j * TILE_SIZE + offs_t) < max_seq_prefix_len) & valid
+    K = tl.load(
+        k_base + k_tile_offset,
+        mask=dim_mask[:, None] & tile_mask[None, :],
+        other=0.0,
+        cache_modifier=KV_cache_modifier,
+    )
+    V = tl.load(
+        v_base + v_tile_offset,
+        mask=v_dim_mask[None, :] & tile_mask[:, None],
+        other=0.0,
+        cache_modifier=KV_cache_modifier,
+    )
+    return K, V
+
+
 kernel_unified_attention_3d_repr = make_kernel_repr(
     "kernel_unified_attention_3d",
     [
@@ -647,6 +706,7 @@ def kernel_unified_attention_3d(
     IS_KV_FP8: tl.constexpr = False,  # bool
     CG_KV_LOADS: tl.constexpr = False,  # bool: decode's .cg KV loads for q > 1
     PAGE_TILE_LOADS: tl.constexpr = False,  # bool: a tile's KV from one page
+    PREFETCH_KV: tl.constexpr = False,  # bool: load tile j + 1 before tile j's dots
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -822,11 +882,38 @@ def kernel_unified_attention_3d(
     if out_scale_ptr is not None:
         out_factor = out_factor / tl.load(out_scale_ptr)
 
+    j_end = min(segm_tile_start + tiles_per_segment, num_tiles)
+    # With TILE_IN_PAGE a tile's KV can be loaded one iteration ahead: the next
+    # tile's loads are in flight while this tile's dots and softmax run.
+    PREFETCH: tl.constexpr = PREFETCH_KV and TILE_IN_PAGE
+    if PREFETCH:
+        K_next, V_next = _page_tile_kv(
+            segm_tile_start,
+            segm_tile_start < j_end,
+            block_tables_ptr,
+            block_table_offset,
+            key_cache_ptr,
+            value_cache_ptr,
+            kv_head_idx,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_k_cache_2,
+            stride_v_cache_0,
+            stride_v_cache_1,
+            stride_v_cache_2,
+            k_tile_offset,
+            v_tile_offset,
+            offs_t,
+            max_seq_prefix_len,
+            dim_mask,
+            v_dim_mask,
+            TILE_SIZE,
+            BLOCK_SIZE,
+            KV_cache_modifier,
+        )
+
     # iterate through tiles within current segment
-    for j in range(
-        segm_tile_start,
-        min(segm_tile_start + tiles_per_segment, num_tiles),
-    ):
+    for j in range(segm_tile_start, j_end):
         seq_offset = j * TILE_SIZE + offs_t
         if TILE_SIZE == BLOCK_SIZE:
             tile_mask = tl.full((1,), 1, dtype=tl.int1)
@@ -836,7 +923,35 @@ def kernel_unified_attention_3d(
         k_mask = None
         v_mask = None
         other = None
-        if SHUFFLED_KV_CACHE:
+        if PREFETCH:
+            K_load = K_next
+            V_load = V_next
+            # the last tile prefetches nothing (masked, its own page entry)
+            K_next, V_next = _page_tile_kv(
+                tl.minimum(j + 1, j_end - 1),
+                j + 1 < j_end,
+                block_tables_ptr,
+                block_table_offset,
+                key_cache_ptr,
+                value_cache_ptr,
+                kv_head_idx,
+                stride_k_cache_0,
+                stride_k_cache_1,
+                stride_k_cache_2,
+                stride_v_cache_0,
+                stride_v_cache_1,
+                stride_v_cache_2,
+                k_tile_offset,
+                v_tile_offset,
+                offs_t,
+                max_seq_prefix_len,
+                dim_mask,
+                v_dim_mask,
+                TILE_SIZE,
+                BLOCK_SIZE,
+                KV_cache_modifier,
+            )
+        elif SHUFFLED_KV_CACHE:
             physical_block_idx_shfl = tl.load(
                 block_tables_ptr + block_table_offset + j
             ).to(tl.int64)
@@ -896,12 +1011,13 @@ def kernel_unified_attention_3d(
             other = 0.0
 
         # K : (HEAD_SIZE, TILE_SIZE)
-        K_load = tl.load(
-            k_base + k_offset,
-            mask=k_mask,
-            other=other,
-            cache_modifier=KV_cache_modifier,
-        )
+        if not PREFETCH:
+            K_load = tl.load(
+                k_base + k_offset,
+                mask=k_mask,
+                other=other,
+                cache_modifier=KV_cache_modifier,
+            )
 
         K = K_load.to(Q.dtype)
         if SHUFFLED_KV_CACHE:
@@ -917,12 +1033,13 @@ def kernel_unified_attention_3d(
             )
 
         # V : (TILE_SIZE, HEAD_SIZE)
-        V_load = tl.load(
-            v_base + v_offset,
-            mask=v_mask,
-            other=other,
-            cache_modifier=KV_cache_modifier,
-        )
+        if not PREFETCH:
+            V_load = tl.load(
+                v_base + v_offset,
+                mask=v_mask,
+                other=other,
+                cache_modifier=KV_cache_modifier,
+            )
 
         V = V_load.to(Q.dtype)
         if SHUFFLED_KV_CACHE:
@@ -1026,6 +1143,12 @@ def kernel_unified_attention_3d(
             + query_offset_1 * NUM_SEGMENTS_PER_SEQ
             + segm_idx
         )
+        # A row that saw no key of this segment (a packed verify row whose
+        # causal horizon ends before the segment) leaves M at 0 and L at 0;
+        # stored as 0 its max would outweigh the row's real maxima in the
+        # reduce once they fall below about -100 (log2), and the row would
+        # come out zero. -inf drops the segment from the merge.
+        M = tl.where(L > 0.0, M, float("-inf"))
         tl.store(segm_max_ptr + segm_offset, M, mask=query_mask_0 & query_mask_1)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=query_mask_0 & query_mask_1)
 
