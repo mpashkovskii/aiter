@@ -212,6 +212,45 @@ def _hd512_short_query(params: _UAParams) -> bool:
     )
 
 
+# A short query's 3D program holds every query row of its (request, KV head):
+# BLOCK_M = next_pow2(max_seqlen_q * num_queries_per_kv), so each request's KV
+# is read once per KV head instead of once per BLOCK_Q rows (BLOCK_M 16 at GQA 8
+# is 2 rows, two programs for a q=4 verify, each over the whole context).
+_HD512_SHORT_QUERY_MAX_BLOCK_M = 64
+# Launch overrides of the packed 3D program (attn_3d keys), {} for the table's.
+_HD512_SHORT_QUERY_3D_CONFIG: dict = {}
+# The 3D kernel reads a tile inside one KV page from one block-table entry.
+_PAGE_TILE_LOADS = False
+
+
+def _attn_3d_triton_config(params: _UAParams) -> dict:
+    config = get_unified_attention_config("attn_3d", params, backend="triton")
+    config["BLOCK_M"] = max(
+        config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
+    )
+    if _hd512_short_query(params):
+        rows = triton.next_power_of_2(params.max_seqlen_q * params.num_queries_per_kv)
+        config["BLOCK_M"] = max(
+            config["BLOCK_M"], min(rows, _HD512_SHORT_QUERY_MAX_BLOCK_M)
+        )
+        config.update(_HD512_SHORT_QUERY_3D_CONFIG)
+    config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
+    assert config["BLOCK_Q"] >= 1
+    return config
+
+
+def _hd512_short_query_split_params(params: _UAParams) -> _UAParams:
+    """Size the KV split by the programs that hold rows, as decode does.
+
+    The 3D grid keeps the upper bound num_tokens // BLOCK_Q + num_seqs, whose
+    padding programs exit at once; counting them took 16 segments for a q=4
+    verify of 35 requests where decode takes 64.
+    """
+    block_q = _attn_3d_triton_config(params)["BLOCK_Q"]
+    num_q_blocks = params.num_seqs * triton.cdiv(params.max_seqlen_q, block_q)
+    return params._replace(num_2d_prgms=num_q_blocks * params.num_kv_heads)
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise.
@@ -451,6 +490,8 @@ def unified_attention(
         split_params = params
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
+        elif not use_gluon_3d and _hd512_short_query(params):
+            split_params = _hd512_short_query_split_params(params)
         config = get_unified_attention_config(
             "kv_split", split_params, backend="gluon" if use_gluon_3d else "triton"
         )
@@ -703,12 +744,7 @@ def _unified_attention_3d_triton(
     NUM_SEGMENTS,
     TILE_SIZE,
 ):
-    config = get_unified_attention_config("attn_3d", params, backend="triton")
-    config["BLOCK_M"] = max(
-        config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv)
-    )
-    config["BLOCK_Q"] = config["BLOCK_M"] // params.num_queries_per_kv
-    assert config["BLOCK_Q"] >= 1
+    config = _attn_3d_triton_config(params)
 
     if params.all_decode:
         total_num_q_blocks = params.num_seqs
@@ -773,6 +809,7 @@ def _unified_attention_3d_triton(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         TILE_SIZE=TILE_SIZE,
         CG_KV_LOADS=_hd512_short_query(params),
+        PAGE_TILE_LOADS=_PAGE_TILE_LOADS,
         **config,
         enable_fp_fusion=True,
     )

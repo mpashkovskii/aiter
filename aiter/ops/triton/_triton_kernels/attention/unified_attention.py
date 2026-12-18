@@ -646,6 +646,7 @@ def kernel_unified_attention_3d(
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
     CG_KV_LOADS: tl.constexpr = False,  # bool: decode's .cg KV loads for q > 1
+    PAGE_TILE_LOADS: tl.constexpr = False,  # bool: a tile's KV from one page
 ):
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -787,6 +788,21 @@ def kernel_unified_attention_3d(
     num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
 
     KV_cache_modifier: tl.constexpr = ".cg" if ALL_DECODE or CG_KV_LOADS else ""
+    # A tile inside one page (TILE_SIZE divides BLOCK_SIZE) reads one block-table
+    # entry: the page is a scalar base and the offsets within it are loop
+    # invariant, instead of a 64-bit address per element and tile.
+    TILE_IN_PAGE: tl.constexpr = (
+        PAGE_TILE_LOADS and not SHUFFLED_KV_CACHE and BLOCK_SIZE % TILE_SIZE == 0
+    )
+    k_base = key_cache_ptr
+    v_base = value_cache_ptr
+    if TILE_IN_PAGE:
+        k_tile_offset = (
+            offs_d[:, None] * stride_k_cache_3 + offs_t[None, :] * stride_k_cache_1
+        )
+        v_tile_offset = (
+            offs_vd[None, :] * stride_v_cache_3 + offs_t[:, None] * stride_v_cache_1
+        )
     if q_descale_ptr is not None:
         q_descale = tl.load(q_descale_ptr)
         qk_scale = qk_scale * q_descale
@@ -835,6 +851,28 @@ def kernel_unified_attention_3d(
                 + kv_head_idx * stride_v_cache_1
                 + offs_shfl
             )
+        elif TILE_IN_PAGE:
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + (j * TILE_SIZE) // BLOCK_SIZE
+            ).to(tl.int64)
+            page_row = (j * TILE_SIZE) % BLOCK_SIZE
+            k_base = (
+                key_cache_ptr
+                + physical_block_idx * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + page_row * stride_k_cache_1
+            )
+            v_base = (
+                value_cache_ptr
+                + physical_block_idx * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + page_row * stride_v_cache_1
+            )
+            k_offset = k_tile_offset
+            v_offset = v_tile_offset
+            v_mask = v_dim_mask[None, :] & tile_mask[:, None]
+            k_mask = dim_mask[:, None] & tile_mask[None, :]
+            other = 0.0
         else:
             physical_block_idx = tl.load(
                 block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
@@ -859,7 +897,7 @@ def kernel_unified_attention_3d(
 
         # K : (HEAD_SIZE, TILE_SIZE)
         K_load = tl.load(
-            key_cache_ptr + k_offset,
+            k_base + k_offset,
             mask=k_mask,
             other=other,
             cache_modifier=KV_cache_modifier,
@@ -880,7 +918,7 @@ def kernel_unified_attention_3d(
 
         # V : (TILE_SIZE, HEAD_SIZE)
         V_load = tl.load(
-            value_cache_ptr + v_offset,
+            v_base + v_offset,
             mask=v_mask,
             other=other,
             cache_modifier=KV_cache_modifier,
